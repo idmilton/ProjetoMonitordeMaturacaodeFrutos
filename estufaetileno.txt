@@ -1,0 +1,432 @@
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP280.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <SPI.h>
+#include <DHT.h>
+#include <SD.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <math.h>
+
+// ===== PINOS DISPLAY TFT =====
+#define TFT_CS   33
+#define TFT_RST  27
+#define TFT_DC   26
+#define TFT_MOSI 23
+#define TFT_SCLK 18
+#define TFT_BL   25
+
+// ===== PINOS SD CARD =====
+#define SD_CS    5
+#define SD_MOSI  13
+#define SD_MISO  12
+#define SD_SCK   14
+
+// ===== PINOS SENSORES =====
+#define DHTPIN   4
+#define DHTTYPE  DHT11
+#define MQ3_PIN  32
+#define I2C_SDA  21
+#define I2C_SCL  22
+#define BMP280_ADDR1 0x76
+#define BMP280_ADDR2 0x77
+
+// ===== CONFIGURAÇÕES BLE =====
+#define BLE_DEVICE_NAME "EstufaEtileno"
+#define SERVICE_UUID        "cdff0001-3f4a-4b5c-bc9b-a0d2b1b6f3e7"
+#define CHARACTERISTIC_UUID "cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7"
+
+// ===== CONSTANTES =====
+#define RL 10.0
+#define CALIB_SAMPLES 50
+#define OFFSET_VELOCIDADE 0.05
+
+// ===== PARÂMETROS DA MÉDIA MÓVEL =====
+#define VEL_WINDOW_SIZE 10
+float vel_buffer[VEL_WINDOW_SIZE];
+int vel_index = 0;
+float vel_sum = 0;
+int vel_samples = 0;
+float velocidade_suavizada = 0;
+
+// ===== INTERVALOS =====
+const unsigned long sdLogInterval = 60000;
+const unsigned long bleNotifyInterval = 1000;
+const unsigned long sensorReadInterval = 2000;
+const unsigned long displayUpdateInterval = 1000;
+
+// ===== INSTÂNCIAS =====
+Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
+SPIClass sdSPI(HSPI);
+DHT dht(DHTPIN, DHTTYPE);
+Adafruit_BMP280 bmp1, bmp2;
+
+// ===== VARIÁVEIS BLE =====
+BLECharacteristic *pCharacteristic;
+bool deviceConnected = false;
+
+// ===== VARIÁVEIS GLOBAIS =====
+float tensaoMQ3 = 0;
+float ppm = 0;
+float temp = 0;
+float hum = 0;
+float p1 = 0;
+float p2 = 0;
+float velocidade_bruta = 0;
+float R0_medio = 0;
+bool sdCardPresente = false;
+String nomeArquivoAtual = "";
+
+int tensaoMQ3f;
+int p2f;
+int tempf;
+int velocidade_suavizadaf;
+
+// ===== TIMESTAMP =====
+unsigned long inicioSistema = 0;
+unsigned long segundosDesdeInicio = 0;
+int dias = 0, horas = 0, minutos = 0, segundos = 0;
+
+// ===== TIMERS =====
+unsigned long lastSensorRead = 0;
+unsigned long lastSDLog = 0;
+unsigned long lastBLENotify = 0;
+unsigned long lastDisplayUpdate = 0;
+
+// ===== CALLBACKS BLE =====
+class MyServerCallbacks: public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    deviceConnected = true;
+    Serial.println("📱 BLE conectado!");
+  }
+  void onDisconnect(BLEServer* pServer) {
+    deviceConnected = false;
+    Serial.println("📱 BLE desconectado");
+    pServer->getAdvertising()->start();
+  }
+};
+
+// ===== FUNÇÃO: ATUALIZAR TIMESTAMP =====
+void atualizarTimestamp() {
+  segundosDesdeInicio = (millis() - inicioSistema) / 1000;
+  dias = segundosDesdeInicio / 86400;
+  horas = (segundosDesdeInicio % 86400) / 3600;
+  minutos = (segundosDesdeInicio % 3600) / 60;
+  segundos = segundosDesdeInicio % 60;
+}
+
+// ===== FUNÇÃO: GERAR NOME DO ARQUIVO =====
+String gerarNomeArquivo() {
+  unsigned long timestamp = millis();
+  char nomeArquivo[40];
+  sprintf(nomeArquivo, "/LOG_%02d%02d%02d_%06lu.csv", 
+          horas, minutos, segundos, timestamp % 1000000);
+  return String(nomeArquivo);
+}
+
+// ===== FUNÇÃO: INICIALIZAR SD CARD =====
+void inicializarSD() {
+  sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  
+  if (!SD.begin(SD_CS, sdSPI)) {
+    sdCardPresente = false;
+    Serial.println("SD Card: FALHA");
+    return;
+  }
+  
+  sdCardPresente = true;
+  nomeArquivoAtual = gerarNomeArquivo();
+  Serial.print("Arquivo: ");
+  Serial.println(nomeArquivoAtual);
+  
+  File arquivo = SD.open(nomeArquivoAtual.c_str(), FILE_WRITE);
+  if (arquivo) {
+    arquivo.println("tempo_seg,dias,horario,tensao_mq3_V,etileno_ppm,temperatura_C,umidade_%,pressao_hPa,velocidade_m_s");
+    arquivo.close();
+    Serial.println("✅ Cabeçalho criado");
+  } else {
+    sdCardPresente = false;
+    Serial.println("❌ Erro ao criar arquivo");
+  }
+}
+
+// ===== FUNÇÃO: REGISTRAR NO SD =====
+void registrarNoSD() {
+  if (!sdCardPresente) return;
+  
+  File arquivo = SD.open(nomeArquivoAtual.c_str(), FILE_APPEND);
+  if (!arquivo) return;
+  
+  arquivo.print(segundosDesdeInicio); arquivo.print(",");
+  arquivo.print(dias); arquivo.print(",");
+  arquivo.print(horas); arquivo.print(":");
+  if (minutos < 10) arquivo.print("0");
+  arquivo.print(minutos); arquivo.print(":");
+  if (segundos < 10) arquivo.print("0");
+  arquivo.print(segundos); arquivo.print(",");
+  arquivo.print(tensaoMQ3, 3); arquivo.print(",");
+  arquivo.print(ppm, 1); arquivo.print(",");
+  arquivo.print(temp, 1); arquivo.print(",");
+  arquivo.print(hum, 1); arquivo.print(",");
+  arquivo.print(p2, 2); arquivo.print(",");
+  arquivo.println(velocidade_suavizada, 3);
+  arquivo.close();
+}
+
+// ===== FUNÇÃO: INICIALIZAR BLE =====
+void inicializarBLE() {
+  BLEDevice::init(BLE_DEVICE_NAME);
+  BLEServer *pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+  pCharacteristic = pService->createCharacteristic(
+                      CHARACTERISTIC_UUID,
+                      BLECharacteristic::PROPERTY_READ | 
+                      BLECharacteristic::PROPERTY_NOTIFY);
+  pCharacteristic->addDescriptor(new BLE2902());
+  pService->start();
+  
+  BLEAdvertising *pAdvertising = pServer->getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->start();
+  
+  Serial.println("BLE inicializado!");
+  Serial.print("Nome: ");
+  Serial.println(BLE_DEVICE_NAME);
+}
+
+// ===== FUNÇÃO: ENVIAR BLE (FORMATO CSV - formattedString) =====
+void enviarBLE() {
+  if (!deviceConnected) return;
+  if (millis() - lastBLENotify < bleNotifyInterval) return;
+  lastBLENotify = millis();
+  
+tensaoMQ3f = tensaoMQ3*1000;
+p2f = p2*100;
+tempf = temp*100;
+velocidade_suavizadaf = velocidade_suavizada*1000;
+
+  // Formato CSV: etileno,velocidade,pressao,temperatura,tensao
+  // Ordem CRÍTICA: deve corresponder exatamente aos índices no phyphox
+  char buffer[120];
+  snprintf(buffer, sizeof(buffer), "%d,%d,%d,%d", tensaoMQ3f, p2f, tempf, velocidade_suavizadaf);
+  
+  pCharacteristic->setValue(buffer);
+  pCharacteristic->notify();
+  
+  // Debug no Serial Monitor
+  Serial.print("BLE: ");
+  Serial.println(buffer);
+}
+
+// ===== FUNÇÃO: MÉDIA MÓVEL =====
+void atualizarMediaMovelVelocidade(float vel_bruta) {
+  vel_sum -= vel_buffer[vel_index];
+  vel_buffer[vel_index] = vel_bruta;
+  vel_sum += vel_bruta;
+  vel_index = (vel_index + 1) % VEL_WINDOW_SIZE;
+  
+  if (vel_samples < VEL_WINDOW_SIZE) {
+    vel_samples++;
+    velocidade_suavizada = vel_sum / vel_samples;
+  } else {
+    velocidade_suavizada = vel_sum / VEL_WINDOW_SIZE;
+  }
+}
+
+// ===== FUNÇÕES DOS SENSORES =====
+float calcularR0(float tensao_saida) {
+  if (tensao_saida <= 0 || tensao_saida >= 5.0) return 0;
+  float Rs = ((5.0 - tensao_saida) / tensao_saida) * RL;
+  return Rs;
+}
+
+float tensaoParaPPM(float tensao_saida, float R0) {
+  if (tensao_saida <= 0 || tensao_saida >= 5.0 || R0 <= 0) return 0;
+  float Rs = ((5.0 - tensao_saida) / tensao_saida) * RL;
+  float razao = Rs / R0;
+  if (razao <= 0) return 0;
+  float ppm = pow(10, (-0.45 * log10(razao) + 1.5));
+  if (ppm < 0.1) ppm = 0.1;
+  if (ppm > 1000) ppm = 1000;
+  return ppm;
+}
+
+// ===== CÁLCULO DA VELOCIDADE =====
+float calcularVelocidade(float p1_hPa, float p2_hPa, float temp_c, float umid) {
+  float p1_Pa = p1_hPa * 100.0;
+  float p2_Pa = p2_hPa * 100.0;
+  float deltaP_Pa = p1_Pa - p2_Pa;
+  if (deltaP_Pa < 0) deltaP_Pa = 0;
+  
+  float press = p1_hPa * 0.34848;
+  float humi = umid * 0.009;
+  float temp1 = temp_c * 0.061;
+  float exp_val = exp(temp1);
+  float result = humi * exp_val;
+  float result2 = press - result;
+  float tempk = temp_c + 273.15;
+  float result3 = result2 / tempk;
+  
+  if (result3 <= 0 || deltaP_Pa <= 0) return 0;
+  
+  float velocidade_bruta = sqrt(2.0 * deltaP_Pa / result3);
+  float velocidade_corrigida = velocidade_bruta - OFFSET_VELOCIDADE;
+  if (velocidade_corrigida < 0) velocidade_corrigida = 0;
+  return velocidade_corrigida;
+}
+
+// ===== CALIBRAÇÃO =====
+void calibrarMQ3() {
+  Serial.println("\n=== CALIBRANDO MQ-3 ===");
+  float soma_R0 = 0;
+  int amostras_validas = 0;
+  
+  for(int i = 0; i < CALIB_SAMPLES; i++) {
+    int valorADC = analogRead(MQ3_PIN);
+    float tensao = valorADC * (3.3 / 4095.0);
+    float R0_atual = calcularR0(tensao);
+    if (R0_atual > 0) {
+      soma_R0 += R0_atual;
+      amostras_validas++;
+    }
+    delay(50);
+  }
+  R0_medio = (amostras_validas > 0) ? soma_R0 / amostras_validas : 60.0;
+  Serial.print("R0 MQ-3: ");
+  Serial.println(R0_medio, 2);
+}
+
+// ===== DISPLAY =====
+void setupDisplay() {
+  tft.initR(INITR_BLACKTAB);
+  tft.setRotation(3);
+  tft.fillScreen(ST77XX_WHITE);
+  tft.setTextColor(ST77XX_BLUE);
+  tft.setTextSize(1);
+  tft.setCursor(2, 2);
+  tft.print("Monitor Etileno");
+  tft.drawLine(0, 12, 160, 12, ST77XX_BLACK);
+  tft.setTextColor(ST77XX_BLACK);
+  tft.setCursor(2, 35); tft.print("MQ-3(V):");
+  tft.setCursor(2, 45); tft.print("ETIL(ppm):");
+  tft.setCursor(2, 55); tft.print("PRESSAO:");
+  tft.setCursor(2, 65); tft.print("VEL.:");
+  tft.setCursor(2, 75); tft.print("SD:");
+  tft.setCursor(2, 85); tft.print("BLE:");
+}
+
+void atualizarDisplay() {
+  tft.fillRect(70, 35, 85, 10, ST77XX_WHITE);
+  tft.fillRect(70, 45, 85, 10, ST77XX_WHITE);
+  tft.fillRect(70, 55, 85, 10, ST77XX_WHITE);
+  tft.fillRect(70, 65, 85, 10, ST77XX_WHITE);
+  tft.fillRect(70, 75, 85, 10, ST77XX_WHITE);
+  tft.fillRect(70, 85, 85, 10, ST77XX_WHITE);
+  
+  tft.setTextColor(ST77XX_RED, ST77XX_WHITE);
+  tft.setCursor(70, 35);
+  tft.print(tensaoMQ3, 3); tft.print(" V");
+  
+  tft.setTextColor(ST77XX_RED, ST77XX_WHITE);
+  tft.setCursor(70, 45);
+  tft.print(ppm, 1); tft.print(" ppm");
+  
+  tft.setTextColor(ST77XX_BLUE, ST77XX_WHITE);
+  tft.setCursor(70, 55);
+  tft.print(p2, 2); tft.print(" hPa");
+  
+  tft.setTextColor(ST77XX_YELLOW, ST77XX_WHITE);
+  tft.setCursor(70, 65);
+  tft.print(velocidade_suavizada, 2); tft.print(" m/s");
+  
+  tft.setTextColor(sdCardPresente ? ST77XX_GREEN : ST77XX_RED, ST77XX_WHITE);
+  tft.setCursor(70, 75);
+  tft.print(sdCardPresente ? "GRAVANDO" : "ERRO");
+  
+  tft.setTextColor(deviceConnected ? ST77XX_GREEN : ST77XX_BLUE, ST77XX_WHITE);
+  tft.setCursor(70, 85);
+  tft.print(deviceConnected ? "CONECTADO" : "AGUARDANDO");
+}
+
+// ===== LER SENSORES =====
+void lerSensores() {
+  int valorADC = analogRead(MQ3_PIN);
+  tensaoMQ3 = valorADC * (3.3 / 4095.0);
+  ppm = tensaoParaPPM(tensaoMQ3, R0_medio);
+  
+  temp = dht.readTemperature();
+  hum = dht.readHumidity();
+  if (isnan(temp) || isnan(hum)) { temp = 25.0; hum = 50.0; }
+  
+  p1 = 0; p2 = 0;
+  for(int i = 0; i < 5; i++) {
+    p1 += bmp1.readPressure() / 100.0;
+    p2 += bmp2.readPressure() / 100.0;
+    delay(2);
+  }
+  p1 /= 5.0;
+  p2 /= 5.0;
+  
+  velocidade_bruta = calcularVelocidade(p1, p2, temp, hum);
+  atualizarMediaMovelVelocidade(velocidade_bruta);
+}
+
+// ===== SETUP =====
+void setup() {
+  Serial.begin(115200);
+  inicioSistema = millis();
+  
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+  
+  analogReadResolution(12);
+  analogSetPinAttenuation(MQ3_PIN, ADC_11db);
+  
+  Wire.begin(I2C_SDA, I2C_SCL);
+  setupDisplay();
+  
+  dht.begin();
+  bmp1.begin(BMP280_ADDR1);
+  bmp2.begin(BMP280_ADDR2);
+  
+  calibrarMQ3();
+  inicializarSD();
+  inicializarBLE();
+  
+  for (int i = 0; i < VEL_WINDOW_SIZE; i++) vel_buffer[i] = 0;
+  
+  lerSensores();
+  atualizarDisplay();
+  
+  Serial.println("✅ Sistema pronto!");
+  Serial.println("Conecte no phyphox: EstufaEtileno");
+  Serial.println("Formato BLE: etileno,velocidade,pressao,temperatura,tensao");
+}
+
+// ===== LOOP =====
+void loop() {
+  atualizarTimestamp();
+  
+  if (millis() - lastSensorRead >= sensorReadInterval) {
+    lastSensorRead = millis();
+    lerSensores();
+  }
+  
+  if (millis() - lastDisplayUpdate >= displayUpdateInterval) {
+    lastDisplayUpdate = millis();
+    atualizarDisplay();
+  }
+  
+  if (millis() - lastSDLog >= sdLogInterval) {
+    lastSDLog = millis();
+    registrarNoSD();
+  }
+  
+  enviarBLE();
+  delay(10);
+}

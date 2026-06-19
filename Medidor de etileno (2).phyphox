@@ -1,0 +1,80 @@
+<phyphox xmlns="https://phyphox.org/xml" xmlns:editor="https://phyphox.org/xml/editor" version="1.19">
+  <title>Medidor de etileno</title>
+  <category>Gases</category>
+  <color>red</color>
+  <description>Medidor de etileno a partir do módulo mq3</description>
+  <link label="Label">https://github.com/idmilton/medidordeetileno</link>
+  <data-containers>
+    <container size="5000">velocidade</container>
+    <container size="5000">p2</container>
+    <container size="5000">temp</container>
+    <container size="5000">tensao</container>
+    <container size="5000">time</container>
+    <container size="5000">tempf</container>
+    <container size="5000">velocidadef</container>
+  </data-containers>
+  <input>
+    <bluetooth id="EstufaEtileno" name="EstufaEtileno" uuid="cdff0001-3f4a-4b5c-bc9b-a0d2b1b6f3e7" mode="notification">
+      <output char="cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7" conversion="formattedString" separator="," index="0">tensao</output>
+      <output char="cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7" conversion="formattedString" separator="," index="1">p2</output>
+      <output char="cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7" conversion="formattedString" separator="," index="2">temp</output>
+      <output char="cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7" conversion="formattedString" separator="," index="3">velocidade</output>
+      <output char="cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7" extra="time">time</output>
+    </bluetooth>
+  </input>
+  <analysis>
+    <divide>
+      <input>temp</input>
+      <input type="value">100</input>
+      <output append="true">tempf</output>
+    </divide>
+    <divide>
+      <input>velocidade</input>
+      <input type="value">100</input>
+      <output append="true">velocidadef</output>
+    </divide>
+  </analysis>
+  <views>
+    <view label="Principal">
+      <value label="Velocidade" color="orange" precision="3">
+        <input>velocidadef</input>
+      </value>
+      <value label="p2" color="blue" precision="0">
+        <input>p2</input>
+      </value>
+      <value label="Temperatura" color="magenta">
+        <input>tempf</input>
+      </value>
+      <value label="Tensão" color="red" precision="0">
+        <input>tensao</input>
+      </value>
+    </view>
+    <view label="Gráficos">
+      <graph label="Velocidade" style="dots" unitX="s" unitY="m/s">
+        <input axis="x">time</input>
+        <input style="dots" lineWidth="2" axis="y">velocidadef</input>
+      </graph>
+      <graph label="Pressão" style="dots" unitX="s" unitY="Pa" yPrecision="0" minY="80000" maxY="150000">
+        <input axis="x">time</input>
+        <input color="blue" style="dots" lineWidth="2" axis="y">p2</input>
+      </graph>
+      <graph label="Temp" style="dots" unitX="s" unitY="ºC">
+        <input axis="x">time</input>
+        <input color="red" style="dots" lineWidth="2" axis="y">tempf</input>
+      </graph>
+      <graph label="Tensão" style="dots" unitX="s" unitY="mV">
+        <input axis="x">time</input>
+        <input color="f92424" style="dots" lineWidth="2" axis="y">tensao</input>
+      </graph>
+    </view>
+  </views>
+  <export>
+    <set name="Aba">
+      <data name="tempo">time</data>
+      <data name="velocidade">velocidade</data>
+      <data name="p2">p2</data>
+      <data name="temp">temp</data>
+      <data name="tensao">tensao</data>
+    </set>
+  </export>
+</phyphox>
