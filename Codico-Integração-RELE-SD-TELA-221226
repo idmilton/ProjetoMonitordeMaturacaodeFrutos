@@ -1,3 +1,4 @@
+
 #include <Wire.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BMP280.h>
@@ -28,7 +29,7 @@
 
 // ===== PINOS SD CARD (SPI compartilhado com a tela) =====
 #define SD_CS    5
-#define SD_MISO  19   // MOSI = 23 e SCK = 18, os mesmos da tela
+#define SD_MISO  19
 
 // ===== PINOS SENSORES =====
 #define DHTPIN   17
@@ -41,8 +42,8 @@
 
 // ===== RELE =====
 #define RELE_PIN 16
-#define RELE_LIGA    HIGH
-#define RELE_DESLIGA LOW
+#define RELE_LIGA    LOW
+#define RELE_DESLIGA HIGH
 
 // ===== BLE =====
 #define BLE_DEVICE_NAME "EstufaEtileno"
@@ -53,14 +54,13 @@
 #define RL 10.0
 #define CALIB_SAMPLES 50
 #define OFFSET_VELOCIDADE 0.05
-// Divisor na saida do MQ-3: 1.0 = sem divisor.
-// Ex.: 10k em serie e 20k para o GND = 1.5
 #define FATOR_DIVISOR_MQ3 1.0
 
 #define CABECALHO_CSV "tempo_seg,dias,horario,tensao_mq3_V,etileno_ppm,temperatura_C,umidade_%,pressao_hPa,velocidade_m_s,pressao1_hPa,temp_bmp1_C,rele"
 
 // ===== MEDIA MOVEL =====
 #define VEL_WINDOW_SIZE 10
+
 float vel_buffer[VEL_WINDOW_SIZE];
 int vel_index = 0;
 float vel_sum = 0;
@@ -77,6 +77,7 @@ const unsigned long sdLogInterval        = 20UL * 60UL * 1000UL;
 const unsigned long RELE_TEMPO_LIGADO    = 10UL * 60UL * 1000UL;
 const unsigned long RELE_TEMPO_DESLIGADO = 110UL * 60UL * 1000UL;
 #endif
+
 const unsigned long bleNotifyInterval = 1000;
 const unsigned long sensorReadInterval = 2000;
 const unsigned long displayUpdateInterval = 1000;
@@ -99,10 +100,11 @@ struct Dado {
   float velocidade;
   float pressao1;
   float tempBmp1;
-  char rele;   // L = ligado, D = desligado
+  char rele;
 };
 
 Dado bufferDados[DATA_BUFFER_SIZE];
+
 int bufferEscritaIdx = 0;
 int bufferLeituraIdx = 0;
 int bufferCount = 0;
@@ -124,12 +126,17 @@ float p1 = 0;
 float p2 = 0;
 float tempBmp1 = 0;
 float R0_medio = 0;
+
 bool sdCardPresente = false;
 String nomeArquivoAtual = "";
 
 unsigned long inicioSistema = 0;
 unsigned long segundosDesdeInicio = 0;
-int dias = 0, horas = 0, minutos = 0, segundos = 0;
+
+int dias = 0;
+int horas = 0;
+int minutos = 0;
+int segundos = 0;
 
 unsigned long lastSensorRead = 0;
 unsigned long lastSDLog = 0;
@@ -149,7 +156,8 @@ int sdFalhasConsecutivas = 0;
 #define COR_NEUTRO   ST77XX_BLUE
 
 // ===== CALLBACKS BLE =====
-class MyServerCallbacks: public BLEServerCallbacks {
+class MyServerCallbacks : public BLEServerCallbacks {
+
   void onConnect(BLEServer* pServer) {
     deviceConnected = true;
     Serial.println("BLE conectado!");
@@ -164,7 +172,9 @@ class MyServerCallbacks: public BLEServerCallbacks {
 
 // ===== TIMESTAMP =====
 void atualizarTimestamp() {
+
   segundosDesdeInicio = (millis() - inicioSistema) / 1000;
+
   dias = segundosDesdeInicio / 86400;
   horas = (segundosDesdeInicio % 86400) / 3600;
   minutos = (segundosDesdeInicio % 3600) / 60;
@@ -173,6 +183,789 @@ void atualizarTimestamp() {
 
 // ===== SD =====
 String gerarNomeArquivo() {
+
   char nome[40];
   int n = 1;
-  // Procura um nome ainda nao
+
+  // Procura um nome ainda nao usado
+  do {
+    snprintf(nome, sizeof(nome), "/LOG_%06d.csv", n++);
+  } while (SD.exists(nome));
+
+  return String(nome);
+}
+
+bool inicializarSD() {
+
+  Serial.println("Inicializando SD...");
+
+  digitalWrite(TFT_CS, HIGH);
+  digitalWrite(SD_CS, HIGH);
+
+  if (!SD.begin(SD_CS, SPI, 1000000)) {
+
+    sdCardPresente = false;
+
+    Serial.println("SD: FALHA na inicializacao");
+
+    return false;
+  }
+
+  if (nomeArquivoAtual == "") {
+    nomeArquivoAtual = gerarNomeArquivo();
+  }
+
+  Serial.print("Arquivo: ");
+  Serial.println(nomeArquivoAtual);
+
+  if (!SD.exists(nomeArquivoAtual.c_str())) {
+
+    File f = SD.open(nomeArquivoAtual.c_str(), FILE_WRITE);
+
+    if (!f) {
+
+      sdCardPresente = false;
+
+      Serial.println("Erro ao criar arquivo");
+
+      return false;
+    }
+
+    f.println(CABECALHO_CSV);
+    f.close();
+
+    Serial.println("Cabecalho criado");
+  }
+
+  sdCardPresente = true;
+
+  return true;
+}
+
+bool tentarReinicializarSD() {
+
+  Serial.println("Tentando reinicializar SD...");
+
+  // Encerra somente a comunicacao com o cartao.
+  // Nao encerra o SPI compartilhado com a tela.
+  SD.end();
+
+  delay(200);
+
+  digitalWrite(TFT_CS, HIGH);
+  digitalWrite(SD_CS, HIGH);
+
+  return inicializarSD();
+}
+
+void contarFalhaSD() {
+
+  sdCardPresente = false;
+
+  sdFalhasConsecutivas++;
+
+  Serial.printf(
+    "Falha no SD (%d de %d)\n",
+    sdFalhasConsecutivas,
+    MAX_SD_FALHAS
+  );
+
+  if (sdFalhasConsecutivas >= MAX_SD_FALHAS) {
+    esp_restart();
+  }
+}
+
+bool escreverRegistro(File &arquivo, const Dado &d) {
+
+  if (!arquivo) return false;
+
+  size_t n = arquivo.printf(
+    "%lu,%d,%d:%02d:%02d,%.3f,%.1f,%.1f,%.1f,%.2f,%.3f,%.2f,%.1f,%c\r\n",
+
+    d.tempo_seg,
+    d.dias,
+    d.horas,
+    d.minutos,
+    d.segundos,
+
+    d.tensao,
+    d.ppm,
+    d.temp,
+    d.hum,
+    d.pressao,
+    d.velocidade,
+    d.pressao1,
+    d.tempBmp1,
+    d.rele
+  );
+
+  return n > 0;
+}
+
+void registrarDados() {
+
+  if (bufferCount == 0) return;
+
+  if (!sdCardPresente && !tentarReinicializarSD()) {
+
+    contarFalhaSD();
+
+    return;
+  }
+
+  File arquivo = SD.open(
+    nomeArquivoAtual.c_str(),
+    FILE_APPEND
+  );
+
+  if (!arquivo) {
+
+    contarFalhaSD();
+
+    return;
+  }
+
+  int gravados = 0;
+
+  while (bufferCount > 0) {
+
+    if (!escreverRegistro(
+          arquivo,
+          bufferDados[bufferLeituraIdx])) {
+
+      arquivo.close();
+
+      contarFalhaSD();
+
+      return;
+    }
+
+    bufferLeituraIdx =
+      (bufferLeituraIdx + 1) % DATA_BUFFER_SIZE;
+
+    bufferCount--;
+
+    gravados++;
+  }
+
+  arquivo.close();
+
+  sdFalhasConsecutivas = 0;
+
+  Serial.printf(
+    "SD: %d registros gravados (tempo %lu s)\n",
+    gravados,
+    segundosDesdeInicio
+  );
+}
+
+void adicionarDadoAoBuffer() {
+
+  Dado novo = {
+    segundosDesdeInicio,
+    dias,
+    horas,
+    minutos,
+    segundos,
+    tensaoMQ3,
+    ppm,
+    temp,
+    hum,
+    p2,
+    velocidade_suavizada,
+    p1,
+    tempBmp1,
+    releLigado ? 'L' : 'D'
+  };
+
+  bufferDados[bufferEscritaIdx] = novo;
+
+  bufferEscritaIdx =
+    (bufferEscritaIdx + 1) % DATA_BUFFER_SIZE;
+
+  if (bufferCount < DATA_BUFFER_SIZE) {
+
+    bufferCount++;
+
+  } else {
+
+    bufferLeituraIdx =
+      (bufferLeituraIdx + 1) % DATA_BUFFER_SIZE;
+  }
+}
+
+// ===== BLE =====
+void inicializarBLE() {
+
+  BLEDevice::init(BLE_DEVICE_NAME);
+
+  BLEServer *pServer = BLEDevice::createServer();
+
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  BLEService *pService =
+    pServer->createService(SERVICE_UUID);
+
+  pCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_READ |
+    BLECharacteristic::PROPERTY_NOTIFY
+  );
+
+  pCharacteristic->addDescriptor(new BLE2902());
+
+  pService->start();
+
+  BLEAdvertising *pAdvertising =
+    pServer->getAdvertising();
+
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+
+  pAdvertising->start();
+
+  Serial.println("BLE inicializado!");
+}
+
+void enviarBLE() {
+
+  if (!deviceConnected) return;
+
+  if (millis() - lastBLENotify < bleNotifyInterval) {
+    return;
+  }
+
+  lastBLENotify = millis();
+
+  char buffer[120];
+
+  snprintf(
+    buffer,
+    sizeof(buffer),
+    "%d,%d,%d,%d,%d",
+
+    (int)(ppm * 10),
+    (int)(velocidade_suavizada * 1000),
+    (int)(p2 * 100),
+    (int)(temp * 100),
+    (int)(tensaoMQ3 * 1000)
+  );
+
+  pCharacteristic->setValue(buffer);
+
+  pCharacteristic->notify();
+}
+
+// ===== CALCULOS =====
+void atualizarMediaMovelVelocidade(float vel_bruta) {
+
+  vel_sum -= vel_buffer[vel_index];
+
+  vel_buffer[vel_index] = vel_bruta;
+
+  vel_sum += vel_bruta;
+
+  vel_index =
+    (vel_index + 1) % VEL_WINDOW_SIZE;
+
+  if (vel_samples < VEL_WINDOW_SIZE) {
+    vel_samples++;
+  }
+
+  velocidade_suavizada =
+    vel_sum / vel_samples;
+}
+
+float lerTensaoMQ3() {
+
+  return analogRead(MQ3_PIN) *
+         (3.3 / 4095.0) *
+         FATOR_DIVISOR_MQ3;
+}
+
+float calcularR0(float v) {
+
+  if (v <= 0 || v >= 5.0) return 0;
+
+  return ((5.0 - v) / v) * RL;
+}
+
+float tensaoParaPPM(float v, float R0) {
+
+  if (v <= 0 || v >= 5.0 || R0 <= 0) {
+    return 0;
+  }
+
+  float razao =
+    (((5.0 - v) / v) * RL) / R0;
+
+  if (razao <= 0) return 0;
+
+  float valor =
+    pow(10, (-0.45 * log10(razao) + 1.5));
+
+  return constrain(valor, 0.1, 1000.0);
+}
+
+float calcularVelocidade(
+  float p1_hPa,
+  float p2_hPa,
+  float temp_c,
+  float umid
+) {
+
+  float deltaP_Pa =
+    (p1_hPa - p2_hPa) * 100.0;
+
+  if (deltaP_Pa <= 0) return 0;
+
+  float densidade =
+    (p1_hPa * 0.34848 -
+     umid * 0.009 * exp(temp_c * 0.061))
+    / (temp_c + 273.15);
+
+  if (densidade <= 0) return 0;
+
+  float v =
+    sqrt(2.0 * deltaP_Pa / densidade)
+    - OFFSET_VELOCIDADE;
+
+  return (v < 0) ? 0 : v;
+}
+
+void calibrarMQ3() {
+
+  Serial.println("Calibrando MQ-3...");
+
+  float soma = 0;
+  int validas = 0;
+
+  for (int i = 0; i < CALIB_SAMPLES; i++) {
+
+    float R0 = calcularR0(lerTensaoMQ3());
+
+    if (R0 > 0) {
+
+      soma += R0;
+
+      validas++;
+    }
+
+    delay(50);
+  }
+
+  R0_medio =
+    (validas > 0) ? soma / validas : 60.0;
+
+  Serial.print("R0 MQ-3: ");
+
+  Serial.println(R0_medio, 2);
+}
+
+// ===== DISPLAY =====
+void textoCentralizado(
+  const char* texto,
+  int centroX,
+  int y,
+  uint8_t tamanho
+) {
+
+  tft.setTextSize(tamanho);
+
+  int x =
+    centroX -
+    (int)(strlen(texto) * 6 * tamanho) / 2;
+
+  if (x < 0) x = 0;
+
+  tft.setCursor(x, y);
+
+  tft.print(texto);
+}
+
+void desenharTelaInicial() {
+
+  tft.fillScreen(ST77XX_BLACK);
+
+  tft.setTextColor(COR_TITULO);
+
+  textoCentralizado(
+    "MONITOR ETILENO",
+    160,
+    19,
+    1
+  );
+
+  tft.drawFastHLine(
+    0, 37, 320, COR_LINHA
+  );
+
+  tft.setTextColor(COR_LABEL);
+
+  textoCentralizado("MQ-3", 75, 43, 1);
+  textoCentralizado("ETILENO", 160, 43, 1);
+  textoCentralizado("PRESSAO", 245, 43, 1);
+
+  tft.drawFastHLine(
+    0, 78, 320, COR_LINHA
+  );
+
+  textoCentralizado("VEL.", 75, 85, 1);
+  textoCentralizado("SD", 160, 85, 1);
+  textoCentralizado("BLE", 245, 85, 1);
+
+  tft.drawFastHLine(
+    0, 121, 320, COR_LINHA
+  );
+}
+
+void mostrarValor(
+  const char* texto,
+  int centroX,
+  int yCaixa,
+  int yTexto,
+  int largura,
+  uint16_t cor
+) {
+
+  tft.fillRect(
+    centroX - largura / 2,
+    yCaixa,
+    largura,
+    18,
+    ST77XX_BLACK
+  );
+
+  tft.setTextColor(cor);
+
+  textoCentralizado(
+    texto,
+    centroX,
+    yTexto,
+    1
+  );
+}
+
+void atualizarDisplay() {
+
+  char texto[32];
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "%.3f",
+    tensaoMQ3
+  );
+
+  mostrarValor(
+    texto, 75, 56, 61, 80, COR_VALOR
+  );
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "%.1f",
+    ppm
+  );
+
+  mostrarValor(
+    texto, 160, 56, 61, 80, COR_VALOR
+  );
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "%.1f",
+    p2
+  );
+
+  mostrarValor(
+    texto, 245, 56, 61, 80, COR_VALOR
+  );
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "%.2f",
+    velocidade_suavizada
+  );
+
+  mostrarValor(
+    texto, 75, 98, 103, 80, COR_VALOR
+  );
+
+  mostrarValor(
+    sdCardPresente ? "GRAVANDO" : "ERRO",
+    160,
+    98,
+    103,
+    80,
+    sdCardPresente ? COR_OK : COR_ERRO
+  );
+
+  mostrarValor(
+    deviceConnected ? "CONECTADO" : "AGUARDANDO",
+    245,
+    98,
+    103,
+    80,
+    deviceConnected ? COR_OK : COR_NEUTRO
+  );
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "RELE: %s",
+    releLigado ? "LIGADO" : "DESLIG."
+  );
+
+  mostrarValor(
+    texto,
+    90,
+    128,
+    133,
+    140,
+    releLigado ? COR_OK : COR_LABEL
+  );
+
+  snprintf(
+    texto,
+    sizeof(texto),
+    "TEMPO: %02d:%02d:%02d",
+    horas,
+    minutos,
+    segundos
+  );
+
+  mostrarValor(
+    texto,
+    230,
+    128,
+    133,
+    140,
+    COR_VALOR
+  );
+}
+
+// ===== SENSORES =====
+void lerSensores() {
+
+  tensaoMQ3 = lerTensaoMQ3();
+
+  ppm = tensaoParaPPM(
+    tensaoMQ3,
+    R0_medio
+  );
+
+  temp = dht.readTemperature();
+
+  hum = dht.readHumidity();
+
+  if (isnan(temp) || isnan(hum)) {
+
+    temp = 25.0;
+
+    hum = 50.0;
+  }
+
+  p1 = 0;
+  p2 = 0;
+
+  for (int i = 0; i < 5; i++) {
+
+    p1 += bmp1.readPressure() / 100.0;
+
+    p2 += bmp2.readPressure() / 100.0;
+
+    delay(2);
+  }
+
+  p1 /= 5.0;
+
+  p2 /= 5.0;
+
+  tempBmp1 = bmp1.readTemperature();
+
+  atualizarMediaMovelVelocidade(
+    calcularVelocidade(p1, p2, temp, hum)
+  );
+}
+
+// ===== RELE =====
+void ligarRele(bool ligar) {
+
+  releLigado = ligar;
+
+  releUltimaTroca = millis();
+
+  digitalWrite(
+    RELE_PIN,
+    ligar ? RELE_LIGA : RELE_DESLIGA
+  );
+
+  Serial.printf(
+    "Rele: %s (tempo %lu s)\n",
+    ligar ? "LIGADO" : "DESLIGADO",
+    segundosDesdeInicio
+  );
+}
+
+void atualizarRele() {
+
+  unsigned long intervalo =
+    releLigado
+      ? RELE_TEMPO_LIGADO
+      : RELE_TEMPO_DESLIGADO;
+
+  if (millis() - releUltimaTroca >= intervalo) {
+
+    ligarRele(!releLigado);
+  }
+}
+
+// ===== SETUP =====
+void setup() {
+
+  Serial.begin(115200);
+
+  inicioSistema = millis();
+
+  // Watchdog 30 s
+  esp_task_wdt_config_t wdt_config = {};
+
+  wdt_config.timeout_ms = 30000;
+  wdt_config.idle_core_mask = 0;
+  wdt_config.trigger_panic = true;
+
+  esp_task_wdt_reconfigure(&wdt_config);
+
+  esp_task_wdt_add(NULL);
+
+  // Rele: modulo ativo em LOW.
+  // HIGH = desligado.
+  pinMode(RELE_PIN, OUTPUT);
+
+  digitalWrite(
+    RELE_PIN,
+    RELE_DESLIGA
+  );
+
+  analogReadResolution(12);
+
+  analogSetPinAttenuation(
+    MQ3_PIN,
+    ADC_11db
+  );
+
+  Wire.begin(
+    I2C_SDA,
+    I2C_SCL
+  );
+
+  // ===== DISPLAY E SPI =====
+  pinMode(TFT_BL, OUTPUT);
+
+  digitalWrite(TFT_BL, LOW);
+
+  pinMode(TFT_CS, OUTPUT);
+
+  digitalWrite(TFT_CS, HIGH);
+
+  pinMode(SD_CS, OUTPUT);
+
+  digitalWrite(SD_CS, HIGH);
+
+  // SPI compartilhado entre display e SD
+  SPI.begin(
+    TFT_SCLK,
+    SD_MISO,
+    TFT_MOSI,
+    TFT_CS
+  );
+
+  tft.init(170, 320);
+
+  tft.setRotation(1);
+
+  desenharTelaInicial();
+
+  digitalWrite(TFT_BL, HIGH);
+
+  // ===== SENSORES =====
+  dht.begin();
+
+  if (!bmp1.begin(BMP280_ADDR1)) {
+
+    Serial.println(
+      "BMP280 #1 (0x76) nao encontrado!"
+    );
+  }
+
+  if (!bmp2.begin(BMP280_ADDR2)) {
+
+    Serial.println(
+      "BMP280 #2 (0x77) nao encontrado!"
+    );
+  }
+
+  calibrarMQ3();
+
+  // ===== CARTAO SD =====
+  if (!inicializarSD()) {
+
+    Serial.println(
+      "SD nao inicializado. Tentarei no loop."
+    );
+  }
+
+  delay(500);
+
+  // Liga o rele depois da inicializacao do SD
+  ligarRele(true);
+
+  // ===== BLE =====
+  inicializarBLE();
+
+  lerSensores();
+
+  atualizarDisplay();
+
+  Serial.println("Sistema pronto!");
+}
+
+// ===== LOOP =====
+void loop() {
+
+  esp_task_wdt_reset();
+
+  atualizarTimestamp();
+
+  atualizarRele();
+
+  if (millis() - lastSensorRead >= sensorReadInterval) {
+
+    lastSensorRead = millis();
+
+    lerSensores();
+
+    adicionarDadoAoBuffer();
+  }
+
+  if (millis() - lastDisplayUpdate >= displayUpdateInterval) {
+
+    lastDisplayUpdate = millis();
+
+    atualizarDisplay();
+  }
+
+  enviarBLE();
+
+  if (millis() - lastSDLog >= sdLogInterval) {
+
+    lastSDLog = millis();
+
+    registrarDados();
+  }
+
+  delay(10);
+}
+
