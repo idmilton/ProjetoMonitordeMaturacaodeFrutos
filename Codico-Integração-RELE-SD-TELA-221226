@@ -1,0 +1,178 @@
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP280.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <SPI.h>
+#include <DHT.h>
+#include <SD.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <math.h>
+#include <esp_task_wdt.h>
+
+// ===== MODO DE TESTE =====
+// 1 = grava a cada 10 s e rele alterna a cada 1 min
+// 0 = tempos normais (20 min; 10 min ligado / 110 min desligado)
+#define MODO_TESTE 0
+
+// ===== PINOS DISPLAY TFT (Ideaspark ST7789) =====
+#define TFT_CS   15
+#define TFT_DC    2
+#define TFT_RST   4
+#define TFT_MOSI 23
+#define TFT_SCLK 18
+#define TFT_BL   32
+
+// ===== PINOS SD CARD (SPI compartilhado com a tela) =====
+#define SD_CS    5
+#define SD_MISO  19   // MOSI = 23 e SCK = 18, os mesmos da tela
+
+// ===== PINOS SENSORES =====
+#define DHTPIN   17
+#define DHTTYPE  DHT11
+#define MQ3_PIN  34
+#define I2C_SDA  21
+#define I2C_SCL  22
+#define BMP280_ADDR1 0x76
+#define BMP280_ADDR2 0x77
+
+// ===== RELE =====
+#define RELE_PIN 16
+#define RELE_LIGA    HIGH
+#define RELE_DESLIGA LOW
+
+// ===== BLE =====
+#define BLE_DEVICE_NAME "EstufaEtileno"
+#define SERVICE_UUID        "cdff0001-3f4a-4b5c-bc9b-a0d2b1b6f3e7"
+#define CHARACTERISTIC_UUID "cdff0002-3f4a-4b5c-bc9b-a0d2b1b6f3e7"
+
+// ===== CONSTANTES =====
+#define RL 10.0
+#define CALIB_SAMPLES 50
+#define OFFSET_VELOCIDADE 0.05
+// Divisor na saida do MQ-3: 1.0 = sem divisor.
+// Ex.: 10k em serie e 20k para o GND = 1.5
+#define FATOR_DIVISOR_MQ3 1.0
+
+#define CABECALHO_CSV "tempo_seg,dias,horario,tensao_mq3_V,etileno_ppm,temperatura_C,umidade_%,pressao_hPa,velocidade_m_s,pressao1_hPa,temp_bmp1_C,rele"
+
+// ===== MEDIA MOVEL =====
+#define VEL_WINDOW_SIZE 10
+float vel_buffer[VEL_WINDOW_SIZE];
+int vel_index = 0;
+float vel_sum = 0;
+int vel_samples = 0;
+float velocidade_suavizada = 0;
+
+// ===== INTERVALOS (ms) =====
+#if MODO_TESTE
+const unsigned long sdLogInterval        = 10000UL;
+const unsigned long RELE_TEMPO_LIGADO    = 60UL * 1000UL;
+const unsigned long RELE_TEMPO_DESLIGADO = 60UL * 1000UL;
+#else
+const unsigned long sdLogInterval        = 20UL * 60UL * 1000UL;
+const unsigned long RELE_TEMPO_LIGADO    = 10UL * 60UL * 1000UL;
+const unsigned long RELE_TEMPO_DESLIGADO = 110UL * 60UL * 1000UL;
+#endif
+const unsigned long bleNotifyInterval = 1000;
+const unsigned long sensorReadInterval = 2000;
+const unsigned long displayUpdateInterval = 1000;
+
+unsigned long releUltimaTroca = 0;
+bool releLigado = false;
+
+// ===== BUFFER DE DADOS =====
+#define DATA_BUFFER_SIZE 700
+
+struct Dado {
+  unsigned long tempo_seg;
+  int dias;
+  int horas, minutos, segundos;
+  float tensao;
+  float ppm;
+  float temp;
+  float hum;
+  float pressao;
+  float velocidade;
+  float pressao1;
+  float tempBmp1;
+  char rele;   // L = ligado, D = desligado
+};
+
+Dado bufferDados[DATA_BUFFER_SIZE];
+int bufferEscritaIdx = 0;
+int bufferLeituraIdx = 0;
+int bufferCount = 0;
+
+// ===== INSTANCIAS =====
+Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
+DHT dht(DHTPIN, DHTTYPE);
+Adafruit_BMP280 bmp1, bmp2;
+
+BLECharacteristic *pCharacteristic;
+bool deviceConnected = false;
+
+// ===== GLOBAIS =====
+float tensaoMQ3 = 0;
+float ppm = 0;
+float temp = 0;
+float hum = 0;
+float p1 = 0;
+float p2 = 0;
+float tempBmp1 = 0;
+float R0_medio = 0;
+bool sdCardPresente = false;
+String nomeArquivoAtual = "";
+
+unsigned long inicioSistema = 0;
+unsigned long segundosDesdeInicio = 0;
+int dias = 0, horas = 0, minutos = 0, segundos = 0;
+
+unsigned long lastSensorRead = 0;
+unsigned long lastSDLog = 0;
+unsigned long lastBLENotify = 0;
+unsigned long lastDisplayUpdate = 0;
+
+int sdFalhasConsecutivas = 0;
+#define MAX_SD_FALHAS 10
+
+// ===== CORES =====
+#define COR_TITULO   ST77XX_YELLOW
+#define COR_LINHA    ST77XX_YELLOW
+#define COR_LABEL    ST77XX_WHITE
+#define COR_VALOR    ST77XX_CYAN
+#define COR_OK       ST77XX_GREEN
+#define COR_ERRO     ST77XX_RED
+#define COR_NEUTRO   ST77XX_BLUE
+
+// ===== CALLBACKS BLE =====
+class MyServerCallbacks: public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    deviceConnected = true;
+    Serial.println("BLE conectado!");
+  }
+
+  void onDisconnect(BLEServer* pServer) {
+    deviceConnected = false;
+    Serial.println("BLE desconectado");
+    pServer->getAdvertising()->start();
+  }
+};
+
+// ===== TIMESTAMP =====
+void atualizarTimestamp() {
+  segundosDesdeInicio = (millis() - inicioSistema) / 1000;
+  dias = segundosDesdeInicio / 86400;
+  horas = (segundosDesdeInicio % 86400) / 3600;
+  minutos = (segundosDesdeInicio % 3600) / 60;
+  segundos = segundosDesdeInicio % 60;
+}
+
+// ===== SD =====
+String gerarNomeArquivo() {
+  char nome[40];
+  int n = 1;
+  // Procura um nome ainda nao
